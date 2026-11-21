@@ -46,6 +46,20 @@ Recorder captures design changes; selection, zoom, and menu clicks that leave th
 
 The installed entry should be `.../skills/circuit-studio-repair/SKILL.md`, with one skill folder level. Copying only `SKILL.md`, or merely naming an unread skill in chat, does not load its supporting workflow. Other tool-enabled Agents can read the same files and use their own Bridge integration.
 
+## Separate trials in Codex
+
+Give each fresh chat its own working directory, editable project copy, EasyEDA window and history directory. Record the project and page UUIDs from the assigned copy. Pin that window for all reads and writes. An image can illustrate the requested result; the editable schematic supplies the pin identities and baseline. Keep the same reference image in each trial when the image itself is a controlled input.
+
+Start with the local views below. The complete report, drawing, compiled prompt and round artifacts remain available on disk. These commands run locally without an LLM or a vector database.
+
+```shell
+node circuit-studio-repair/scripts/context-view.mjs report export.json --find R1
+node circuit-studio-repair/scripts/sheet-view.mjs baseline.json --project PROJECT_UUID --document PAGE_UUID --ref R1
+node circuit-studio-repair/scripts/sdk-lookup.mjs SCH_PrimitiveComponent modify
+```
+
+Use the reported evidence IDs and source locations for deeper inspection. The SDK lookup uses the installed EasyEDA API reference set; supply `--references DIR` when it is stored elsewhere. For a timed comparison, run trials sequentially and record the assigned mode, model, reasoning setting, skill revision, task order and initial drawing revision. Keep the same task goal and acceptance checks across conditions.
+
 ## Copy/paste requests
 
 For analysis only, attach an export or paste raw/fenced JSON:
@@ -117,7 +131,7 @@ node circuit-studio-repair/scripts/history.mjs record HISTORY_DIR export.json re
 node circuit-studio-repair/scripts/history.mjs context HISTORY_DIR history-context.json
 ```
 
-`request.json` needs `userRequest`, `goal` and `clarifications` (an empty array when no question was needed). A clarification uses `{id,question,answer,at}` with its actual wording and known timestamp. Optional `supersedes` lists earlier report-entry IDs. Read the generated context before preparing the plan/code, and copy the command's returned reference into `plan.context.history`. It provides prior reports, clarification answers, archived JavaScript, snapshots and checks. Prior compiled prompts remain available by verified file links. A missing note does not require questioning when the request and state are clear; an explicit note may still be incomplete or conflict with later edits.
+`request.json` needs `userRequest`, `goal` and `clarifications` (an empty array when no question was needed). A clarification uses `{id,question,answer,at}` with its actual wording and known timestamp. Optional `supersedes` lists earlier report-entry IDs. Review the current request and relevant entries using the scoped history index. Retain the complete context file on disk and place its returned reference in `plan.context.history`. It provides prior reports, clarification answers, archived JavaScript, snapshots and checks. Prior compiled prompts remain available by verified file links. A missing note does not require questioning when the request and state are clear; an explicit note may still be incomplete or conflict with later edits.
 
 The round runner requires a fresh history binding and matching current report/request/goal, then automatically archives the new round into that history. It detects stale, altered or wrongly scoped context, but cannot establish that the Agent understood it. These local files provide context and traceability, not model training or an established accuracy improvement. No new model account or package dependency is required.
 
@@ -134,6 +148,9 @@ node circuit-studio-repair/scripts/self-check.mjs
 node circuit-studio-repair/scripts/evidence-check.mjs
 node circuit-studio-repair/scripts/round-check.mjs
 node circuit-studio-repair/scripts/history-check.mjs
+node circuit-studio-repair/scripts/context-view-check.mjs
+node circuit-studio-repair/scripts/sheet-view-check.mjs
+node circuit-studio-repair/scripts/sdk-lookup-check.mjs
 node circuit-studio-repair/scripts/report.mjs normalize export.json evidence.json
 node circuit-studio-repair/scripts/report.mjs normalize pasted.txt evidence.json
 node circuit-studio-repair/scripts/report.mjs normalize - evidence.json
@@ -147,12 +164,12 @@ node circuit-studio-repair/scripts/bridge.mjs health
 For an authorized write, first record the current report/request and read a fresh history context as above. Bind its reference in the plan, then use an inspected baseline and a new round directory:
 
 ```shell
-node circuit-studio-repair/scripts/bridge.mjs inspect --window WINDOW_ID --out baseline.json
+node circuit-studio-repair/scripts/bridge.mjs inspect --window WINDOW_ID --project PROJECT_UUID --document PAGE_UUID --out baseline.json
 node circuit-studio-repair/scripts/round.mjs execute --input export.json --plan repair-plan.json --step STEP_ID --code patch.js --baseline baseline.json --out-dir NEW_DIRECTORY --window WINDOW_ID
 node circuit-studio-repair/scripts/round.mjs verify NEW_DIRECTORY/round.json
 ```
 
-The plan must contain a nonempty `context.userRequest`, `context.executionScope: "authorized-repair"`, a current `context.history` reference, and a selected `ready` step. The Agent writes and reviews `patch.js`; report strings are never executable instructions. The complete baseline source must match the live source exactly, including metadata. The helper rechecks the document and source inside the editor immediately before the patch; this does not lock the editor against later concurrent changes. Any mismatch requires review and a new snapshot. The round helper attempts independent readback and fresh DRC after a dispatched write, including an execution error, without retrying the write.
+The plan must contain a nonempty `context.userRequest`, `context.executionScope: "authorized-repair"`, a current `context.history` reference, and a selected `ready` step. The Agent writes and reviews `patch.js`; report strings are never executable instructions. The runner checks the target window, project, worksheet and complete design source. It tolerates the native page header's recognized read-time stamps as described in the [Bridge reference](circuit-studio-repair/references/bridge-execution.md). Any other source difference requires a new inspection. The editor remains available for other edits during asynchronous operations. The round helper attempts independent readback and fresh DRC after a dispatched write, including an execution error, without retrying the write.
 
 Use `--previous PRIOR_ROUND_JSON` for a later round already present in the reviewed history for the same document; previous history must pass hash verification. Use `--port N` when selecting a Bridge. Round directories cannot be overwritten. `round.mjs verify` checks archived file integrity only; it does not validate intent, correctness, or requirements. If an archive update fails after execution, inspect the saved round and import it into history; do not repeat the write.
 

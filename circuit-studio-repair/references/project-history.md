@@ -44,7 +44,7 @@ The importer verifies the manifest and retained artifact hashes, requires the sa
 
 ## Read context, then author the plan and code
 
-Read `NEW_CONTEXT.json` before deciding targets or authoring JavaScript. It contains the current request/goal, earlier reports and clarification answers, actual archived repair JavaScript, snapshots and check results. Original compiled prompts and binary live evidence remain available through verified file links, avoiding recursively embedding earlier history. For large histories, inspect the relevant referenced files; do not silently truncate and claim full review.
+Keep `NEW_CONTEXT.json` on disk to bind the plan to this history revision. Before deciding targets or authoring JavaScript, run `node "SKILL_DIR/scripts/context-view.mjs" history HISTORY_DIR --project PROJECT_ID --document DOCUMENT_UUID` to review the current request and earlier decisions. Open the relevant entry or artifact when a target, constraint, or previous edit needs checking. The full verified context still supplies links to original artifacts. A bounded view covers only the entries and fields it displays.
 
 Copy the `context` command's returned reference into `repair-plan.json` as `context.history`: `{file,sha256,headId,projectId,documentId}`. A relative `file` resolves from the plan directory. `context.userRequest` and `goal` must match the latest recorded request; `inputSha256` must match its report. Compilation includes verified history when this reference is present. Existing analysis-only plans remain readable without it; round execution requires it.
 
@@ -57,7 +57,7 @@ These checks establish file consistency and a declared context binding. They can
 Rollback is a new authorised refinement, not a one-click restore. First record the user's explicit rollback request, inspect the current worksheet and prepare the history context. Then obtain a comparison for a retained round:
 
 ```text
-node "SKILL_DIR/scripts/bridge.mjs" inspect --window WINDOW_ID --out CURRENT_BASELINE.json
+node "SKILL_DIR/scripts/bridge.mjs" inspect --window WINDOW_ID --project PROJECT_ID --document DOCUMENT_UUID --out CURRENT_BASELINE.json
 node "SKILL_DIR/scripts/history.mjs" rollback HISTORY_DIR ROUND_ID CURRENT_BASELINE.json ROLLBACK_CONTEXT.json
 ```
 

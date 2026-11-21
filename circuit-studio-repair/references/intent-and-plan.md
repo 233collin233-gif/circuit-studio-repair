@@ -73,8 +73,8 @@ Review affected targets, desired states, preserved conditions, and unresolved qu
 
 ## Later execution and idempotence
 
-Offline plans must not assert that a live schematic is unchanged. On continuation, match the page and read the current design, check each precondition, and compare desired state. Skip satisfied steps; reanalyze stale premises. For execution, the complete live source must match the inspected baseline exactly. A metadata-only difference also requires review and a new snapshot, even when it does not indicate a changed design requirement.
+Offline plans must not assert that a live schematic is unchanged. On continuation, match the page and read the current design, check each precondition, and compare desired state. Skip satisfied steps; reanalyze stale premises. For execution, use the runner's complete baseline check and re-inspect any design change. Its handling of native read-time header stamps is described in [Bridge execution](bridge-execution.md).
 
 Use [the round workflow](bridge-execution.md) for writes. Each round selects one `ready` step, archives its actual code and evidence, and links only hash-verified prior history for the same document. Never overwrite a round or automatically repeat an uncertain write. `round.mjs verify` establishes file integrity only; `executed-awaiting-review` and `executed-checks-incomplete` are not acceptance judgments.
 
-Verify changed state, requirements, and preservation constraints, then run fresh DRC and retain the complete native log. Connectivity may also require native network evidence. Coordinate overlap and a reduced DRC count cannot by themselves prove electrical connectivity or circuit function. Record remaining unknowns instead of claiming full electrical correctness.
+Verify changed state, requirements and preservation constraints using the round's readback and fresh DRC. Retain the complete native log. Connectivity may also require native network evidence. Coordinate overlap and a reduced DRC count cannot by themselves prove electrical connectivity or circuit function. Record remaining unknowns instead of claiming full electrical correctness.

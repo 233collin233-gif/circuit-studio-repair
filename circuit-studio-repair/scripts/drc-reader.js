@@ -126,7 +126,7 @@ async function _scrapeEasyedaDrcPanel({ progress, timeoutMs = 30000, rerun = fal
   }
 }
 
-async function triggerFreshDrc({ timeoutMs = 30000 } = {}) {
+async function triggerFreshDrc({ timeoutMs = 30000, beforeCheck } = {}) {
   if (typeof eda === 'undefined' || !eda.sch_Drc || typeof eda.sch_Drc.check !== 'function') {
     throw new Error('Schematic DRC is unavailable in this environment. The recording has been preserved.');
   }
@@ -145,6 +145,7 @@ async function triggerFreshDrc({ timeoutMs = 30000 } = {}) {
     const oldText = oldRows.map(node => node.innerText);
     let timer;
     try {
+      if (beforeCheck) await beforeCheck();
       // false means violations exist. The promise can resolve before React
       // replaces the previous DRC log, so it is not a DOM completion signal.
       await Promise.race([

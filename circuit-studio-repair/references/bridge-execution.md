@@ -6,18 +6,18 @@ The package does not start a server or install EasyEDA/Bridge. Use the connected
 
 ```text
 node "SKILL_DIR/scripts/bridge.mjs" health
-node "SKILL_DIR/scripts/bridge.mjs" inspect --window WINDOW_ID --out INSPECT.json
+node "SKILL_DIR/scripts/bridge.mjs" inspect --window WINDOW_ID --project PROJECT_UUID --document PAGE_UUID --out INSPECT.json
 node "SKILL_DIR/scripts/round.mjs" execute --input INPUT --plan PLAN.json --step STEP_ID --code PATCH.js --baseline INSPECT.json --out-dir NEW_DIRECTORY --window WINDOW_ID
 node "SKILL_DIR/scripts/round.mjs" verify NEW_DIRECTORY/round.json
 ```
 
 Discovery checks ports 49620-49629 for `/health` with `service:easyeda-bridge`. Use `--port` if there is more than one Bridge. `--window` may be omitted only with one connected window; otherwise match identities and select the verified target. Ask the user to identify a window only if available evidence cannot decide. Requests use an explicit window without changing the global selection.
 
-`inspect` returns complete source and document identity; preserve its output as the baseline. Match the live page to the input and plan. If Lint/text has no document UUID, do not assume the currently open window is its origin. Compare affected final-source design records and current state. The complete live source must then match the baseline exactly before the write. Metadata-only differences also block execution and require review and a new snapshot; do not remove metadata to make a comparison pass. The helper checks source and document identity again inside the editor immediately before executing the patch. This is not an editor lock: later edits during asynchronous operations remain possible.
+`inspect` returns complete source and document identity; preserve its output as the baseline. Match the live page to the input and plan. If Lint/text has no document UUID, do not assume the currently open window is its origin. Compare affected final-source design records and current state. The runner compares the complete source. For a recognized native schematic page header, it can tolerate regenerated `client`, `updateTime` and `version` stamps. All design records remain protected. Use the runner's comparison and preserve both original captures. The wrapper rechecks the target inside the editor before invoking the patch. Call `await assertRepairTarget()` before a subsequent mutation after asynchronous work. The editor remains open to concurrent user input.
 
 The plan must have `context.executionScope: "authorized-repair"`, a nonempty `context.userRequest`, and a selected `ready` step. The Agent authors and reviews `PATCH.js` using verified SDK methods, never code copied from an export. Review scope, preconditions, desired-state checks, and preserved properties. The helper's guards do not prove that arbitrary JavaScript affects only the intended objects.
 
-Prepare and read [scoped project history](project-history.md) first. `context.history` must bind the current report/request/goal to its fresh verified context. The runner locks that local history during execution and appends the round artifacts; this does not lock EDA. If a previous round is explicitly linked, it must already occur in the reviewed history. A rollback uses a new inspected baseline, comparison context, explicit rollback request and reviewed inverse JavaScript through this same path; there is no blind snapshot restoration.
+Prepare [scoped project history](project-history.md) and inspect the relevant entries via the local history index. `context.history` must bind the current report/request/goal to its fresh verified context. The runner locks that local history during execution and appends the round artifacts; this does not lock EDA. If a previous round is explicitly linked, it must already occur in the reviewed history. A rollback uses a new inspected baseline, comparison context, explicit rollback request and reviewed inverse JavaScript through this same path; there is no blind snapshot restoration.
 
 Use a new output directory for each round; existing directories are not overwritten. Add `--previous PRIOR_ROUND_JSON` to link later work. Previous history must pass hash verification and concern the same document. No write is automatically retried.
 
@@ -40,12 +40,12 @@ These statuses are not correctness verdicts. `executed-awaiting-review` concerns
 For an inspected exception, the lower-level helper remains available:
 
 ```text
-node "SKILL_DIR/scripts/bridge.mjs" run --window WINDOW_ID --document PAGE_UUID --code PATCH.js --out step-result.json
-node "SKILL_DIR/scripts/bridge.mjs" inspect --window WINDOW_ID --document PAGE_UUID --out after.json
-node "SKILL_DIR/scripts/bridge.mjs" drc --window WINDOW_ID --document PAGE_UUID --out drc-after.json
+node "SKILL_DIR/scripts/bridge.mjs" run --window WINDOW_ID --project PROJECT_UUID --document PAGE_UUID --baseline INSPECT.json --code PATCH.js --out step-result.json
+node "SKILL_DIR/scripts/bridge.mjs" inspect --window WINDOW_ID --project PROJECT_UUID --document PAGE_UUID --out after.json
+node "SKILL_DIR/scripts/bridge.mjs" drc --window WINDOW_ID --project PROJECT_UUID --document PAGE_UUID --out drc-after.json
 ```
 
-This path does not waive authorization, exact baseline matching, evidence archiving, or independent post-write checks. Use the round workflow for normal repair writes.
+The low-level commands do not supply the round's history lock, archive or semantic review. Use the archived round for Codex repair tasks, including independent experimental trials.
 
 ## Runtime and current API
 
@@ -80,7 +80,7 @@ After each round:
 
 1. Read back the changed objects and native connectivity as required.
 2. Verify the user's desired state and explicitly preserved requirements, properties, and unrelated design records.
-3. Run a fresh native DRC, retain original rows, and compare target and newly introduced problems without hiding duplicate rows.
+3. Use the round's fresh native DRC if available and complete. Retain the original rows and compare target and newly introduced problems. Repeat the check only if the earlier result is unavailable, incomplete or stale.
 4. Record which checks succeeded, failed, or remain unknown. A complete DRC or no reported violations does not prove electrical or functional correctness.
 
 Default to at most two reviewed local repair rounds; each invocation dispatches one selected step's patch without retrying. Stop the affected branch for repeated failure, no progress, changed window/page, or outside editing. Preserve partial results and backups. An uncertain write must not be automatically repeated. Any follow-up needs reviewed current state, a fresh baseline, and a new linked round. Revert only confirmed mistakes from this run when doing so will not overwrite subsequent user edits.

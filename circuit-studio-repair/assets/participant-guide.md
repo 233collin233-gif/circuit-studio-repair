@@ -112,7 +112,7 @@ The response uses seven fields: input/mode/limitations; explicit request; inferr
 
 Execution outcomes are `not-executed`, `blocked`, `execution-unknown`, `executed-awaiting-review`, or `executed-checks-incomplete`. The Agent must explain what each result means for this round. A generated prompt does not mean the schematic changed; an executed round still needs review against your requirements and preserved conditions. A fresh DRC does not prove electrical or functional correctness.
 
-Normal writes use `round.mjs execute`, which requires an explicit repair request, a ready plan step, a fresh scoped history binding, and an exact match between the inspected baseline and current complete source. A changed source requires a new inspection and review. The helper attempts readback and fresh DRC after a dispatched write even when execution reports an error. A timeout is uncertain and must not trigger an automatic repeat. Avoid concurrent editing while the Agent is writing or verifying.
+Normal writes use `round.mjs execute`, which requires an explicit repair request, a ready plan step, a fresh scoped history binding, and a complete baseline check bound to the intended window, project and sheet. A change to the drawing requires a new inspection and review. The helper attempts readback and fresh DRC after a dispatched write even when execution reports an error. A timeout is uncertain and must not trigger an automatic repeat. Avoid concurrent editing while the Agent is writing or verifying.
 
 `round.mjs verify ROUND_JSON` checks archived file integrity only. It does not grade intent interpretation or validate the circuit. Keep real exports, round histories, and participant information outside the public repository.
 

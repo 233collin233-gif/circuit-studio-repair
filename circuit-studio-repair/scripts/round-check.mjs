@@ -5,7 +5,11 @@ import path from 'node:path';
 import http from 'node:http';
 import vm from 'node:vm';
 import { MessageChannel } from 'node:worker_threads';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { executeRound, verifyRound } from './round.mjs';
+import { execute, sameSchematicSource } from './bridge.mjs';
 import { parseInput, sha256 } from './report.mjs';
 import { initHistory, recordReport, writeHistoryContext, loadHistoryContext, prepareRollback, appendRound } from './history.mjs';
 
@@ -14,6 +18,7 @@ import { initHistory, recordReport, writeHistoryContext, loadHistoryContext, pre
 const tempRoot = await fs.realpath(os.tmpdir());
 const temp = await fs.mkdtemp(path.join(tempRoot, 'circuit-round-check-'));
 const documentId = 'synthetic-page';
+const projectId = 'synthetic-project', windowId = 'synthetic-window', tabId = 'synthetic-tab';
 const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 const decode = bytes => JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
 const source = endpoint => JSON.stringify({
@@ -30,13 +35,14 @@ await eda.sample.write(state);
 return { status: 'applied', primitiveId: 'wire-1' };
 `;
 
-let state;
-function reset(overrides = {}) {
-  state = {
-    documentId, source: originalSource, calls: [], requests: [], writes: 0,
-    inspectCount: 0, drcChecks: 0, ...overrides
+function editorState(overrides = {}) {
+  return {
+    documentId, projectId, windowId, tabId, source: originalSource, calls: [], requests: [], writes: 0,
+    inspectCount: 0, sourceReads: 0, drcChecks: 0, ...overrides
   };
 }
+let state;
+function reset(overrides) { state = editorState(overrides); }
 reset();
 
 function panel(generation) {
@@ -66,23 +72,26 @@ function panel(generation) {
   };
 }
 
-async function runEditor(code, command) {
+async function runEditor(code, command, state) {
   let root = panel('old');
   const doc = {
     defaultView: { Event: class Event {}, MessageChannel },
     querySelector: selector => selector === '#schDrcPrimaryLog' ? root : null
   };
   const eda = {
-    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: state.documentId, type: 'SCH_PAGE' }) },
+    dmt_Project: { getCurrentProjectInfo: async () => state.projectId ? { uuid: state.projectId } : undefined },
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: state.documentId, tabId: state.tabId,
+      parentProjectUuid: state.parentProjectUuid ?? state.projectId, documentType: state.documentType ?? 1 }) },
     sys_FileManager: { getDocumentSource: async () => {
       const value = state.source;
       if (command === 'inspect' && state.changeDocumentDuringInspect) {
         state.documentId = 'different-page';
         state.changeDocumentDuringInspect = false;
       }
-      return value;
+      state.onSourceRead?.(command);
+      return state.sourceForRead ? state.sourceForRead(value, ++state.sourceReads) : value;
     } },
-    sys_PanelControl: { openBottomPanel: async () => {} },
+    sys_PanelControl: { openBottomPanel: async () => { state.onPanelOpen?.(); } },
     sch_Drc: { check: async () => {
       state.drcChecks++;
       if (state.drcFailure) throw new Error('Synthetic DRC failed.');
@@ -92,7 +101,7 @@ async function runEditor(code, command) {
       return false; // A captured log containing violations is not a repair verdict.
     } },
     sample: {
-      read: async () => JSON.parse(state.source),
+      read: async () => { state.onPatchRead?.(); return JSON.parse(state.source); },
       write: async value => {
         state.source = JSON.stringify(value);
         state.writes++;
@@ -117,7 +126,8 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (req.url === '/eda-windows') {
-    res.end(JSON.stringify({ windows: [{ windowId: 'synthetic-window', connected: true }] }));
+    const windows = [state, ...(state.peer ? [state.peer] : [])].map(s => ({ windowId: s.windowId, connected: !s.disconnected }));
+    res.end(JSON.stringify({ windows, activeWindowId: state.peer?.windowId ?? state.windowId }));
     return;
   }
   if (req.url !== '/execute') { res.statusCode = 404; res.end('{}'); return; }
@@ -125,33 +135,34 @@ const server = http.createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
     const payload = JSON.parse(body);
-    assert.equal(payload.windowId, 'synthetic-window');
+    const editor = [state, state.peer].find(s => s && s.windowId === payload.windowId);
+    assert.ok(editor, 'Every call must explicitly address a connected window.');
     const command = payload.code.includes('SYNTHETIC_ROUND_PATCH') ? 'run'
       : payload.code.includes('CircuitStudioLinter.runLint') ? 'drc' : 'inspect';
-    state.calls.push(command);
+    editor.calls.push(command);
     if (command === 'inspect') {
-      state.inspectCount++;
-      if (state.failReadback && state.inspectCount === 2) throw new Error('Synthetic readback unavailable.');
+      editor.inspectCount++;
+      if (editor.failReadback && editor.inspectCount === 2) throw new Error('Synthetic readback unavailable.');
     }
-    if (command === 'run' && state.changeSourceBeforeRun) {
-      const changed = JSON.parse(state.source);
+    if (command === 'run' && editor.changeSourceBeforeRun) {
+      const changed = JSON.parse(editor.source);
       changed.untouched.value = '22k';
-      state.source = JSON.stringify(changed);
+      editor.source = JSON.stringify(changed);
     }
-    let result = await runEditor(payload.code, command);
-    if (command === 'run' && state.dropRunResponse) {
+    let result = await runEditor(payload.code, command, editor);
+    if (command === 'run' && editor.dropRunResponse) {
       res.destroy(); // Mutation happened, but the client cannot know its outcome.
       return;
     }
     if (command === 'drc') {
-      if (state.incompleteDrc) result.diag.complete = false;
-      if (state.staleDrc) result.diag.rerun = false;
-      if (state.emptyDrc) {
+      if (editor.incompleteDrc) result.diag.complete = false;
+      if (editor.staleDrc) result.diag.rerun = false;
+      if (editor.emptyDrc) {
         result.issues = []; result.text = '';
         result.diag = { complete: true, copied: 0, expected: 0, rerun: true };
       }
     }
-    res.end(JSON.stringify({ success: true, result }));
+    res.end(JSON.stringify({ success: true, result, windowId: editor.replyWindowId ?? editor.windowId }));
   } catch (error) {
     res.statusCode = 500;
     res.end(JSON.stringify({ success: false, error: error.message }));
@@ -175,7 +186,9 @@ async function fixture(changes = {}) {
   const dir = path.join(temp, 'input-' + (++serial));
   await fs.mkdir(dir);
   const targetDocumentId = changes.documentId ?? documentId;
-  const baseline = { document: { uuid: targetDocumentId, type: 'SCH_PAGE' },
+  const targetProjectId = changes.projectId ?? projectId;
+  const baseline = { windowId: changes.windowId ?? windowId, projectId: targetProjectId,
+    document: { uuid: targetDocumentId, documentType: 1, tabId: changes.tabId ?? tabId, parentProjectUuid: targetProjectId },
     source: changes.source ?? originalSource };
   const inputBytes = changes.input ?? Buffer.from('\uFEFF' + JSON.stringify({
     kind: 'recorder', schemaVersion: 2, sessionId: 'synthetic-session',
@@ -216,7 +229,7 @@ async function fixture(changes = {}) {
   };
   for (const [file, bytes] of Object.entries(values)) await fs.writeFile(path.join(dir, file), bytes);
   const historyDir = changes.historyDir ?? path.join(dir, 'history');
-  if (!changes.historyDir) await initHistory(historyDir, { projectId: 'synthetic-project', documentId: targetDocumentId });
+  if (!changes.historyDir) await initHistory(historyDir, { projectId: targetProjectId, documentId: targetDocumentId });
   await recordReport(historyDir, { input: path.join(dir, 'input.txt'), context: {
     userRequest: plan.context.userRequest || 'Synthetic current request.', goal: plan.goal, clarifications: []
   } });
@@ -325,6 +338,160 @@ try {
     assert.equal(state.writes, 0);
     assert.deepEqual(state.calls, ['inspect']);
     await verifyRound(result.file);
+  });
+
+  await test('Parallel chats use captured windows and projects even with identical sheet IDs and sources', async () => {
+    state.peer = editorState({ windowId: 'peer-window', projectId: 'peer-project', tabId: 'peer-tab' });
+    const first = await fixture();
+    const second = await fixture({ windowId: state.peer.windowId, projectId: state.peer.projectId, tabId: state.peer.tabId,
+      code: patch.replaceAll('new-pin', 'peer-pin') });
+    const [a, b] = await Promise.all([executeRound(first.options), executeRound(second.options)]);
+    for (const [result, editor] of [[a, state], [b, state.peer]]) {
+      assert.equal(result.record.status, 'executed-awaiting-review');
+      assert.equal(result.record.windowId, editor.windowId);
+      assert.equal(result.record.projectId, editor.projectId);
+      assert.deepEqual(editor.calls, ['inspect', 'run', 'inspect', 'drc']);
+      assert.equal(editor.writes, 1);
+      for (const file of ['before.json', 'after.json', 'drc-after.json']) {
+        const saved = await readJson(result, file);
+        assert.equal(saved.windowId, editor.windowId);
+        assert.equal(saved.projectId, editor.projectId);
+        assert.equal(saved.document.tabId, editor.tabId);
+      }
+      await verifyRound(result.file);
+    }
+    assert.equal(JSON.parse(state.source).wire.endpoint, 'new-pin');
+    assert.equal(JSON.parse(state.peer.source).wire.endpoint, 'peer-pin');
+    assert.ok(!state.requests.includes('/eda-windows/select'));
+  });
+
+  await test('A changed window argument cannot redirect a scoped baseline', async () => {
+    const f = await fixture();
+    f.options.window = 'different-window';
+    await rejected(f, /Baseline.*windowId/);
+  });
+
+  await test('A captured window that disconnects before selection leaves a verifiable blocked round', async () => {
+    const f = await fixture();
+    state.disconnected = true;
+    state.peer = editorState({ windowId: 'another-window' });
+    const result = await executeRound(f.options);
+    assert.equal(result.record.windowId, null);
+    assert.equal(result.record.status, 'blocked');
+    assert.equal((await readJson(result, 'baseline.json')).windowId, windowId);
+    assert.deepEqual(state.calls, []);
+    assert.deepEqual(state.peer.calls, []);
+    await verifyRound(result.file);
+    assert.equal((await loadHistoryContext(f.historyDir)).entries.at(-1).roundId, result.record.roundId);
+  });
+
+  await test('A baseline from a different project cannot bind a matching worksheet ID to this history', async () => {
+    await rejected(await fixture({ changeBaseline: b => {
+      b.projectId = 'different-project'; b.document.parentProjectUuid = b.projectId;
+    } }), /Baseline.*projectId/);
+  });
+
+  for (const [field, changed] of [['projectId', 'different-project'], ['projectId', null], ['parentProjectUuid', 'different-project'], ['tabId', 'another-tab'], ['documentType', 3]]) {
+    await test('A live ' + field + ' of ' + changed + ' prevents preflight even when the page and source match', async () => {
+      const f = await fixture(); state[field] = changed;
+      const result = await executeRound(f.options);
+      assert.equal(result.record.status, 'blocked');
+      assert.deepEqual(state.calls, ['inspect']);
+      assert.equal(state.writes, 0);
+      await verifyRound(result.file);
+    });
+  }
+
+  for (const field of ['projectId', 'tabId']) {
+    await test('The inner source check detects a ' + field + ' switch before the patch starts', async () => {
+      const f = await fixture();
+      state.onSourceRead = command => { if (command === 'run') state[field] = 'switched-target'; };
+      const result = await executeRound(f.options);
+      assert.equal(state.writes, 0);
+      assert.equal(result.record.status, 'execution-unknown');
+      assert.equal(result.record.stages.readback, 'failed');
+      assert.equal(state.drcChecks, 0);
+    });
+  }
+
+  await test('A reviewed patch can guard a later SDK mutation after an asynchronous lookup', async () => {
+    const f = await fixture({ code: patch.replace('await eda.sample.write', 'await assertRepairTarget();\nawait eda.sample.write') });
+    state.onPatchRead = () => { state.tabId = 'different-tab'; };
+    const result = await executeRound(f.options);
+    assert.equal(state.writes, 0);
+    assert.equal(result.record.status, 'execution-unknown');
+    assert.equal(state.drcChecks, 0);
+  });
+
+  await test('Old document-only baselines still use the reviewed current project on a single window', async () => {
+    const legacy = b => { delete b.windowId; delete b.projectId; delete b.document.tabId; delete b.document.parentProjectUuid; };
+    const f = await fixture({ changeBaseline: legacy });
+    assert.equal((await executeRound(f.options)).record.status, 'executed-awaiting-review');
+    reset({ projectId: 'different-project' });
+    const next = await fixture({ changeBaseline: legacy });
+    assert.equal((await executeRound(next.options)).record.status, 'blocked');
+    assert.equal(state.writes, 0);
+  });
+
+  await test('A read-only inspection captures the addressed identity and rejects a conflicting gateway reply', async () => {
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const inspected = await execute(base, windowId, 'inspect', { projectId, documentId });
+    assert.equal(inspected.projectId, projectId);
+    assert.equal(inspected.document.tabId, tabId);
+    assert.equal(inspected.windowId, windowId);
+    assert.equal(inspected.source, originalSource);
+    state.replyWindowId = 'different-window';
+    await assert.rejects(execute(base, windowId, 'inspect'), /different window/);
+    await assert.rejects(execute(base, undefined, 'inspect'), /addressed Bridge window/);
+    assert.equal(state.writes, 0);
+  });
+
+  await test('The lower-level CLI can bind a saved inspection and guard a direct call', async () => {
+    const f = await fixture(), snapshot = path.join(f.dir, 'inspect.json'), out = path.join(f.dir, 'direct.json');
+    const script = fileURLToPath(new URL('./bridge.mjs', import.meta.url));
+    const cli = (...args) => promisify(execFile)(process.execPath, [script, ...args, '--port', f.options.port], { windowsHide: true });
+    await cli('inspect', '--window', windowId, '--project', projectId, '--document', documentId, '--out', snapshot);
+    const run = () => cli('run', '--baseline', snapshot, '--project', projectId, '--document', documentId, '--code', f.options.code, '--out', out);
+    state.projectId = 'different-project';
+    await assert.rejects(run(), /Target project/);
+    assert.equal(state.writes, 0);
+    state.projectId = projectId;
+    await run();
+    assert.equal(decode(await fs.readFile(out)).status, 'applied');
+    assert.equal(state.writes, 1);
+    await assert.rejects(run(), /Source changed/);
+    assert.equal(state.writes, 1);
+  });
+
+  function nativeSource(read, changes = {}, body = '{"type":"WIRE","id":"w1"}||{}|') {
+    const stamp = 1700000000000 + read;
+    const header = { uuid: documentId, docType: 'SCH_PAGE', editVersion: '1.0', client: read.toString(16).padStart(16, '0'),
+      updateTime: stamp, version: String(stamp), name: 'Fixture', ...changes };
+    return '{"type":"DOCHEAD"}||' + JSON.stringify(header) + '|\n' + body;
+  }
+  await test('Only the recognized native header stamps may vary between source reads', async () => {
+    const a = nativeSource(1), b = nativeSource(2);
+    assert.ok(sameSchematicSource(a, b));
+    for (const other of [
+      nativeSource(2, { version: '1' }), nativeSource(2, { uuid: 'different-page' }),
+      nativeSource(2, { editVersion: '2.0' }), nativeSource(2, { name: 'Edited' }),
+      nativeSource(2, { client: 'unknown' }), nativeSource(2, { extra: true }),
+      nativeSource(2, {}, 'different body'), b.replace('|\n', '|\r\n'),
+      b.replace('"version":', '"name":"Fixture","version":'), b.replace('"uuid":', ' "uuid":')
+    ]) assert.equal(sameSchematicSource(a, other), false);
+    assert.equal(sameSchematicSource('unknown format', 'unknown format'), true);
+    assert.equal(sameSchematicSource('unknown format', 'other format'), false);
+  });
+
+  await test('Both preflight and inner write guard accept read-stamp changes and archive original bytes', async () => {
+    state.source = nativeSource(0);
+    state.sourceForRead = (value, read) => value === nativeSource(0) ? nativeSource(read) : value;
+    const f = await fixture({ source: state.source, code: '// SYNTHETIC_ROUND_PATCH\nawait eda.sample.write({ changed: true });' });
+    const result = await executeRound(f.options);
+    assert.equal(result.record.status, 'executed-awaiting-review');
+    assert.equal((await readJson(result, 'baseline.json')).source, nativeSource(0));
+    assert.equal((await readJson(result, 'before.json')).source, nativeSource(1));
+    assert.equal(state.writes, 1);
   });
 
   await test('Current source differing from the reviewed baseline blocks mutation', async () => {
@@ -486,6 +653,9 @@ try {
   await test('A pre-history round can be imported with its actual code, state and outcome', async () => {
     const f = await fixture(), result = await executeRound(f.options);
     const plan = await readJson(result, 'repair-plan.json'); delete plan.context.history;
+    const legacyExecution = await readJson(result, 'execution-result.json');
+    delete legacyExecution.projectId;
+    await replaceFixtureArtifact(result, 'execution-result.json', legacyExecution);
     const bytes = await replaceFixtureArtifact(result, 'repair-plan.json', plan);
     await editManifest(result, record => {
       record.planSha256 = sha256(bytes);
@@ -601,7 +771,7 @@ try {
     });
   }
 
-  for (const field of ['roundId', 'documentId', 'inputSha256', 'status']) {
+  for (const field of ['roundId', 'documentId', 'windowId', 'projectId', 'inputSha256', 'status']) {
     await test('Archived execution result ' + field + ' must agree with the manifest', async () => {
       const f = await fixture(), result = await executeRound(f.options);
       const execution = await readJson(result, 'execution-result.json');
@@ -722,6 +892,17 @@ try {
     assert.equal(result.record.stages.drc, 'failed');
     assert.equal(state.drcChecks, 0);
     assert.equal(state.writes, 1);
+  });
+
+  await test('Tab switch while DRC opens the panel prevents the native check on the new tab', async () => {
+    const f = await fixture();
+    state.onPanelOpen = () => { state.tabId = 'different-tab'; };
+    const result = await executeRound(f.options);
+    assert.equal(result.record.stages.readback, 'captured');
+    assert.equal(result.record.stages.drc, 'failed');
+    assert.equal(state.drcChecks, 0);
+    assert.equal(state.writes, 1);
+    await verifyRound(result.file);
   });
 
   await test('A failed fresh DRC is recorded as failed without retrying the repair', async () => {

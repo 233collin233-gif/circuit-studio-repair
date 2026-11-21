@@ -24,11 +24,12 @@ export async function lockHistory(dir) {
   return () => fs.rmdir(lock);
 }
 
-export async function loadHistoryContext(dir) {
+export async function loadHistoryContext(dir, { scope, includeContent } = {}) {
   dir = await fs.realpath(dir);
   const index = json(await fs.readFile(path.join(dir, 'history.json')));
   if (index.schema !== 'circuit-studio-history/v1' || !Array.isArray(index.entries)) throw new Error('Invalid project history');
   text(index.projectId, 'history projectId'); text(index.documentId, 'history documentId');
+  if (scope && (index.projectId !== scope.projectId || index.documentId !== scope.documentId)) throw new Error('History project/document scope mismatch');
   const entries = [], seen = new Set();
   let previous = null, currentRequest = null;
   for (const item of index.entries) {
@@ -49,7 +50,12 @@ export async function loadHistoryContext(dir) {
       const data = await fs.readFile(file);
       if (sha256(data) !== ref.sha256 || data.length !== ref.bytes) throw new Error('History artifact changed: ' + ref.file);
       // Earlier compiled prompts already embed history: keep their verified links to avoid recursive duplication.
-      artifacts[ref.file] = { file, sha256: ref.sha256, ...(ref.file.endsWith('.bin') || ['history-context.json', 'repair-prompt.md'].includes(ref.file) ? {} : { content: data.toString('utf8') }) };
+      const keep = includeContent ? (event.type === 'report' && ref.file === 'request.json') || includeContent(ref.file, event)
+        : !['history-context.json', 'repair-prompt.md'].includes(ref.file);
+      const artifact = { file, sha256: ref.sha256 };
+      if (keep && !ref.file.endsWith('.bin')) artifact.content = includeContent
+        ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data) : data.toString('utf8');
+      artifacts[ref.file] = artifact;
     }
     if (event.type === 'report') {
       if (!artifacts['input.txt'] || !artifacts['request.json'] || !artifacts['evidence.json']) throw new Error('Missing report history artifacts');

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseInput, compile, normalize, sha256, verifyLiveEvidence } from './report.mjs';
-import { discover, selectWindow, execute } from './bridge.mjs';
+import { baselineTarget, discover, selectWindow, execute, sameSchematicSource } from './bridge.mjs';
 import { verifyHistoryReview, lockHistory, appendRound, verifyRollback } from './history.mjs';
 
 const json = bytes => JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
@@ -42,9 +42,10 @@ export async function verifyRound(file) {
   }
   const plan = json(archived.get('repair-plan.json')), result = json(archived.get('execution-result.json'));
   compile(plan, parseInput(archived.get('input.txt')));
+  const baseline = json(archived.get('baseline.json'));
   if (plan.steps.find(step => step.id === record.stepId)?.documentId !== record.documentId
-      || json(archived.get('baseline.json')).document?.uuid !== record.documentId) throw new Error('Round metadata does not match plan/baseline document.');
-  for (const field of ['roundId', 'documentId', 'inputSha256', 'status']) {
+      || baseline.document?.uuid !== record.documentId) throw new Error('Round metadata does not match plan/baseline document.');
+  for (const field of ['roundId', 'documentId', 'windowId', ...(result.projectId !== undefined ? ['projectId'] : []), 'inputSha256', 'status']) {
     if (result[field] !== record[field]) throw new Error('Execution result metadata mismatch: ' + field);
   }
   if (record.projectId !== undefined) {
@@ -53,12 +54,23 @@ export async function verifyRound(file) {
     const history = json(historyBytes);
     if (history.projectId !== record.projectId || history.documentId !== record.documentId || history.headId !== record.historyHeadId
         || plan.context?.history?.sha256 !== record.historyContextSha256) throw new Error('Archived history context scope mismatch');
+    const target = baselineTarget(baseline, { documentId: record.documentId, projectId: record.projectId, windowId: record.windowId });
+    for (const file of ['before.json', 'after.json', 'drc-after.json']) {
+      if (!archived.has(file)) continue;
+      const snapshot = json(archived.get(file));
+      if (snapshot.document?.uuid !== target.documentId ||
+          (snapshot.projectId !== undefined && snapshot.projectId !== target.projectId) ||
+          (snapshot.document.parentProjectUuid && snapshot.document.parentProjectUuid !== target.projectId) ||
+          (snapshot.windowId !== undefined && snapshot.windowId !== target.windowId) ||
+          (target.tabId && snapshot.document.tabId !== target.tabId)) throw new Error('Archived target mismatch: ' + file);
+    }
   }
   if (record.previousRoundId !== null) {
     const prior = archived.get('previous-round.json');
     if (!prior || sha256(prior) !== record.previousManifest?.sha256) throw new Error('Previous manifest hash mismatch.');
     const previous = json(prior);
-    if (previous.roundId !== record.previousRoundId || previous.documentId !== record.documentId) throw new Error('Previous round identity mismatch.');
+    if (previous.roundId !== record.previousRoundId || previous.documentId !== record.documentId ||
+        (previous.projectId !== undefined && record.projectId !== undefined && previous.projectId !== record.projectId)) throw new Error('Previous round identity mismatch.');
   } else if (record.previousManifest !== null || archived.has('previous-round.json')) throw new Error('Unexpected previous round metadata.');
   return { record, sha256: sha256(bytes), file: location };
 }
@@ -85,6 +97,7 @@ export async function executeRound(options) {
   if (previous && previous.record.documentId !== step.documentId) throw new Error('Previous round belongs to a different document.');
   const baseDir = path.dirname(path.resolve(options.plan));
   const history = await verifyHistoryReview(plan, baseDir, step.documentId);
+  const target = baselineTarget(baseline, { documentId: step.documentId, projectId: history.context.projectId, windowId: options.window });
   if (previous && !history.context.entries.some(entry => entry.roundId === previous.record.roundId)) throw new Error('Previous round is missing from the reviewed project history');
   const rollback = await verifyRollback(plan, baseDir, options.baseline, history);
   const prompt = compile(plan, evidence, history.context);
@@ -140,16 +153,19 @@ export async function executeRound(options) {
     }));
     await checkpoint();
     ({ base } = await discover(options.port));
-    record.windowId = await selectWindow(base, options.window);
-    const before = await execute(base, record.windowId, 'inspect', { documentId: step.documentId });
+    record.windowId = await selectWindow(base, target.windowId);
+    const before = await execute(base, record.windowId, 'inspect', target);
     await save('before.json', before);
-    if (before.document?.uuid !== step.documentId || before.source !== baseline.source) throw new Error('Live source differs from the reviewed baseline. Inspect again and revise the plan/code before a new round.');
+    if (before.projectId !== target.projectId || before.document?.uuid !== target.documentId ||
+        !sameSchematicSource(baseline.source, before.source)) throw new Error('Live target or source differs from the reviewed baseline. Inspect again and revise the plan/code before a new round.');
+    // A legacy baseline may predate tab IDs. Pin the observed tab for all remaining calls.
+    target.tabId = before.document.tabId;
     record.stages.preflight = 'passed';
     record.status = 'execution-unknown'; record.stages.execution = 'dispatching';
     // Persist the unknown state BEFORE the call: a crash/timeout must not imply no write.
     await checkpoint(); dispatched = true;
     try {
-      const returned = await execute(base, record.windowId, 'run', { documentId: step.documentId, code, expectedSource: baseline.source });
+      const returned = await execute(base, record.windowId, 'run', { ...target, code, expectedSource: baseline.source });
       await save('bridge-result.json', { returned: returned ?? null });
       record.stages.execution = 'returned';
     } catch (error) {
@@ -162,13 +178,13 @@ export async function executeRound(options) {
     }
     // Readback and DRC are independent attempts. A failed/uncertain write is never retried.
     try {
-      const after = await execute(base, record.windowId, 'inspect', { documentId: step.documentId });
+      const after = await execute(base, record.windowId, 'inspect', target);
       await save('after.json', after); record.stages.readback = 'captured';
     } catch (error) {
       record.stages.readback = 'failed'; record.errors.push({ stage: 'readback', message: error.message });
     }
     try {
-      const drc = await execute(base, record.windowId, 'drc', { documentId: step.documentId });
+      const drc = await execute(base, record.windowId, 'drc', target);
       await save('drc-after.json', drc);
       drcStatus = normalize(drc).drcStatus;
       record.stages.drc = drcStatus === 'complete' && drc.diag?.rerun === true ? 'captured' : 'incomplete';
@@ -186,7 +202,7 @@ export async function executeRound(options) {
     record.finishedAt = new Date().toISOString();
     await save('execution-result.json', {
       schema: 'circuit-studio-execution/v1', roundId: record.roundId, inputSha256: record.inputSha256,
-      status: record.status, documentId: record.documentId, windowId: record.windowId,
+      status: record.status, projectId: record.projectId, documentId: record.documentId, windowId: record.windowId,
       userRequest: plan.context.userRequest, goal: plan.goal, preserve: plan.preserve,
       steps: [{ id: step.id, execution: record.stages.execution, targets: step.targets, desiredState: step.desiredState,
         evidence: step.evidence, verification: step.verify.map(check => ({ check, status: 'not-assessed' })) }],
