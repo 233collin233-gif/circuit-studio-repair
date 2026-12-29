@@ -1,4 +1,22 @@
-# Circuit Studio v1.2.21 and Repair Skill
+# Circuit Studio for EasyEDA Pro
+
+## Circuit Studio v1.2.28
+
+[Download the v1.2.28 extension](https://raw.githubusercontent.com/233collin233-gif/circuit-studio-repair/main/circuit-studio_v1.2.28.eext) · [Release notes](https://github.com/233collin233-gif/circuit-studio-repair/releases/tag/v1.2.28)
+
+Import `circuit-studio_v1.2.28.eext` in the EasyEDA Pro extension manager (EasyEDA Pro 2.2.38 or later). Open a schematic, then choose **Circuit Studio → Circuit Studio Panel**.
+
+The panel opens on **Combined**. Start listening, select objects, demonstrate edits or mark an area and add notes. **Stop and check** requests one fresh native DRC check and saves the available results with the recorded evidence. Lint, Recorder and Graphical Annotation remain available separately.
+
+In Combined, remove temporary outlines after saving their notes and before stopping. Export reports before closing the panel. Reports can contain private schematic data and notes.
+
+SHA-256 of the extension: `b4ae566df1d7836869c60fc61f923a80d1707bb9987f0ea723c7ee2139ab7e0a`.
+
+This release updates the extension only. The older package and Repair Skill documentation below remain available for reproducing the earlier workflow.
+
+---
+
+## Circuit Studio v1.2.21 and Repair Skill
 
 Circuit Studio collects schematic evidence in EasyEDA Pro. The accompanying `circuit-studio-repair` skill lets an external Agent interpret that evidence, explain candidate edit intent, create a traceable plan and prompt, and apply authorized changes through EasyEDA Bridge.
 
